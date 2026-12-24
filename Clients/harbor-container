@@ -5,7 +5,7 @@ Reaches the Mac at $HARBOR_HOST (default host.docker.internal:47821; enable Sett
 Key: $HARBOR_AGENT_KEY, else the file $HARBOR_AGENT_KEY_FILE (default /run/secrets/harbor_agent_key,
 which Harbor writes for you). Runs the command inside the container; output is redacted.
 """
-import json, os, re, socket, subprocess, sys, threading
+import base64, json, os, re, socket, subprocess, sys, threading
 
 HELP = """harbor-container: use approved credentials without seeing them.
 
@@ -107,18 +107,125 @@ def expand(text, secrets, users):
     return TEMPLATE.sub(lambda m: (users if m.group(2) else secrets).get(m.group(1), ""), text)
 
 
-def redact(text, secrets):
-    for alias, secret in sorted(secrets.items(), key=lambda item: -len(item[1])):
-        if secret:
-            text = text.replace(secret, "{{%s}}" % alias)
-    return text
+def json_escaped(text, slash, ascii_only, html, upper):
+    short = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
+    out = []
+    for c in text:
+        if c in short:
+            out.append(short[c])
+        elif c == "/" and slash:
+            out.append("\\/")
+        elif ord(c) < 32 or (html and c in "<>&") or (ascii_only and ord(c) > 126):
+            units = c.encode("utf-16-be")
+            out += [("\\u%04X" if upper else "\\u%04x") % int.from_bytes(units[i:i + 2], "big") for i in range(0, len(units), 2)]
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def forms(secret):
+    """(bytes, may be wrapped over lines) for every form of a secret that is masked."""
+    value = secret.strip("\r\n")
+    plain = value.replace("\r\n", "\n")
+    found = [(plain.encode(), False)]
+    if "\n" in plain:
+        found += [(line.strip().encode(), False) for line in plain.split("\n") if len(line.strip().encode()) >= 8]
+    if len(value.encode()) < 4:
+        return found
+    for text in {value, plain}:
+        raw = text.encode()
+        shifted = [base64.b64encode(bytes(k) + raw)[(0, 2, 3)[k]:(k + len(raw)) * 8 // 6] for k in range(3)]
+        for encoded in [base64.b64encode(raw)] + shifted:
+            found += [(encoded, True), (encoded.replace(b"+", b"-").replace(b"/", b"_"), True)]
+        found += [(raw.hex().encode(), True), (raw.hex().upper().encode(), True)]
+        for safe in (b"-._~", b"-._~/", b"-._~!'()*"):
+            for plus in (False, True):
+                for code in ("%%%02X", "%%%02x"):
+                    found.append(("".join(chr(b) if chr(b).isascii() and chr(b).isalnum() or b in safe else "+" if plus and b == 32
+                                          else code % b for b in raw).encode(), False))
+        for n in range(16):
+            found.append((json_escaped(text, n & 1, n & 2, n & 4, n & 8).encode(), False))
+    return found
+
+
+class Redactor:
+    """Same as Redactor in Sources/HarborCore/Runner.swift: change both."""
+
+    def __init__(self, secrets):
+        seen, self.patterns, self.held = set(), {}, b""
+        for alias, secret in sorted(secrets.items()):
+            for raw, wraps in forms(secret):
+                if raw and raw not in seen:
+                    seen.add(raw)
+                    self.patterns.setdefault(raw[0], []).append((raw, b"{{%s}}" % alias.encode(), wraps))
+        for group in self.patterns.values():
+            group.sort(key=lambda p: -len(p[0]))
+        self.start = re.compile(b"[" + b"".join(b"\\x%02x" % b for b in self.patterns) + b"]") if self.patterns else None
+
+    def match(self, pattern, i):
+        """End of the match, 0 for none, -1 if the output stops in the middle of one."""
+        raw, _, wraps = pattern
+        held = self.held
+        for byte in raw:
+            skipped = 0
+            while i < len(held) and held[i] != byte and skipped < 2 and (held[i] == 13 or (wraps and held[i] == 10)):
+                i += 1
+                skipped += 1
+            if i >= len(held):
+                return -1
+            if held[i] != byte:
+                return 0
+            i += 1
+        return i
+
+    def feed(self, data, at_end=False):
+        # ponytail: Python loop per possible first byte, fine for command output, slow for many megabytes.
+        self.held += data
+        held, out, i = self.held, [], 0
+        while i < len(held):
+            hit = self.start.search(held, i) if self.start else None
+            if not hit:
+                out.append(held[i:])
+                i = len(held)
+                break
+            out.append(held[i:hit.start()])
+            i, end, masks, wait = hit.start(), 0, [], False
+            for pattern in self.patterns[held[i]]:
+                found = self.match(pattern, i)
+                if found < 0 and not at_end:
+                    wait = True
+                    break
+                if found > 0:
+                    end, masks = found, [pattern[1]]
+                    break
+            j = i + 1
+            while j < end and not wait:
+                for pattern in self.patterns.get(held[j], ()):
+                    found = self.match(pattern, j)
+                    if found < 0 and not at_end:
+                        wait = True
+                        break
+                    if found > end:
+                        end = found
+                        if masks[-1] != pattern[1]:
+                            masks.append(pattern[1])
+                j += 1
+            if wait:
+                break
+            out.append(b"".join(masks) if end else held[i:i + 1])
+            i = end or i + 1
+        self.held = held[i:]
+        return b"".join(out)
 
 
 def pump(source, sink, secrets):
-    # ponytail: line-buffered like the macOS CLI; progress bars without newlines show at the end.
-    for line in iter(source.readline, b""):
-        sink.write(redact(line.decode(errors="replace"), secrets).encode())
+    redactor = Redactor(secrets)
+    while True:
+        chunk = source.read1(65536)
+        sink.write(redactor.feed(chunk, at_end=not chunk))
         sink.flush()
+        if not chunk:
+            return
 
 
 def run(args):

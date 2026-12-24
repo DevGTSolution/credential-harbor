@@ -8,14 +8,16 @@ public enum Wire {
     public static let directory = "/Users/Shared/CredentialHarbor"
     public static let socketPath = directory + "/harbor.sock"
     public static let cliPath = directory + "/bin/harbor"
+    /// Written by the app that installed the CLI: its bundle path, so the CLI starts exactly that copy.
+    public static let appPathFile = directory + "/bin/app-path"
     public static let keyVariable = "HARBOR_AGENT_KEY"
     /// Optional localhost TCP listener for containers (Docker Desktop: host.docker.internal:47821).
     public static let tcpPort: UInt16 = 47821
     /// What this broker supports, answered to "hello" before any Keychain access.
-    public static let features = ["noninteractive"]
+    public static let features = ["noninteractive", "script", "preflight"]
 
     public struct Request: Codable, Sendable {
-        public var op: String // "hello" | "list" | "fetch" | "done"
+        public var op: String // "hello" | "list" | "fetch" | "done" | "preflight" (1.7: checks a fetch, reads no secret)
         public var key = ""
         public var aliases: [String] = []
         public var command = ""
@@ -23,8 +25,10 @@ public enum Wire {
         public var exit: Int32?
         /// Background callers: fail instead of showing any unlock or access dialog.
         public var noninteractive: Bool?
-        public init(op: String, key: String = "", aliases: [String] = [], command: String = "", cwd: String = "", exit: Int32? = nil, noninteractive: Bool? = nil) {
-            self.op = op; self.key = key; self.aliases = aliases; self.command = command; self.cwd = cwd; self.exit = exit; self.noninteractive = noninteractive
+        /// `harbor script`: the script's resolved path, checked against credentials locked to scripts. Older apps ignore it.
+        public var script: String?
+        public init(op: String, key: String = "", aliases: [String] = [], command: String = "", cwd: String = "", exit: Int32? = nil, noninteractive: Bool? = nil, script: String? = nil) {
+            self.op = op; self.key = key; self.aliases = aliases; self.command = command; self.cwd = cwd; self.exit = exit; self.noninteractive = noninteractive; self.script = script
         }
     }
 
@@ -48,6 +52,16 @@ public enum Wire {
             self.ok = ok; self.error = error; self.agent = agent; self.credentials = credentials; self.features = features
         }
         public static func deny(_ reason: String) -> Response { Response(ok: false, error: reason) }
+    }
+
+    /// Process ID on the other end of a connected Unix socket.
+    /// "pid 123" for a known pid; "pid unknown" instead of the 0 a failed LOCAL_PEERPID gives (test6 F2).
+    public static func describePID(_ pid: pid_t) -> String { pid > 0 ? "pid \(pid)" : "pid unknown" }
+
+    public static func peerPID(_ fd: Int32) -> pid_t {
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, 0 /* SOL_LOCAL */, 0x002 /* LOCAL_PEERPID */, &pid, &size) == 0 ? pid : 0
     }
 
     public static func connect() -> Int32? {

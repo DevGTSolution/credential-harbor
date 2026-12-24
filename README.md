@@ -2,13 +2,14 @@
 
 # Credential Harbor
 
-**Let AI agents use your Mac's Keychain credentials without seeing them.**
+**Let AI agents use your Mac's Keychain credentials without pasting them into a chat.**
 
 AI coding agents (Claude Code, Codex, Cursor, your own bots) keep stopping to ask for a
 password, an API key or a sudo prompt. Pasting secrets into a chat puts them in transcripts
 and logs. Credential Harbor is a small macOS app plus a `harbor` CLI. You approve credentials
 once, you decide which agent may use which one, and agents run commands with those
-credentials injected. The values never enter the model's context.
+credentials injected. Harbor masks the values in the output, which keeps them out of the model's context
+unless an agent sets out to get one ([what that means](#security-model-read-this)).
 
 ```sh
 harbor run --stdin AI-Server -- ssh server.local 'sudo -S -p "" launchctl list'
@@ -27,22 +28,23 @@ harbor run --env TF_VAR_client_secret='{{AI-CloudAPI}}' -- terraform plan
 * **Agents call `harbor`.** The CLI sends the agent key and the credential names to the app over a
   local socket, gets the values back, and runs the command **as the caller**. Secrets are injected
   through `{{AI-X}}` / `{{AI-X.user}}` placeholders, `--env`, `--stdin`, or `--askpass` (answers ssh
-  and `sudo -A` prompts). Every occurrence in the output is replaced with `{{AI-X}}`.
+  and `sudo -A` prompts). In the output, the value is replaced with `{{AI-X}}`, also
+  when it spans lines or is base64, hex, URL-encoded or JSON-escaped.
 * **You stay in control.** Activity log (who, what, exit code), per-agent pause, revoke, Pause all,
-  notifications for denied or unknown callers, a per-credential health check, and four themes.
-  **Replace secret** rotates a credential without touching who may use it.
+  notifications for denied or unknown callers, a per-credential health check, and five themes.
+  **Edit** changes a credential's secret or username without touching who may use it.
 * **It lives in the menu bar.** Harbor starts in the background with a menu bar icon showing
   whether it's serving agents and the last few requests. Open the window from there; closing it
   keeps Harbor running. Turn on **Start in the menu bar at login** for overnight work.
 * **Background jobs never get a dialog.** `harbor run --noninteractive …` doesn't start the app or
   show any Keychain prompt: it exits 77 if the request is denied, the keychain is locked or macOS
   would ask, 69 if the app isn't running, and 64 if the app is too old for the mode.
-* **Services can use a key file.** For an **Other** agent, **Write key file** saves its key to
+* **Services can use a key file.** For an **Other** agent, **Write Key File** saves its key to
   `/Users/Shared/CredentialHarbor/keys/<agent-name>.key` (0600, in a 0700 folder), so a
   LaunchAgent or daemon can read it at startup instead of holding it in its config.
 
-* **Move to another Mac.** **Settings → Export settings…** saves agents, which credentials each may use,
-  notes and settings to a file (iCloud Drive by default). **Import settings…** on the other Mac lists every
+* **Move to another Mac.** **Settings → Export Settings…** saves agents, which credentials each may use,
+  notes and settings to a file (iCloud Drive by default). **Import Settings…** on the other Mac lists every
   change before applying it. Passwords and agent keys never leave the Mac they're on
   ([what's in the file](docs/guide.md#8-move-to-another-mac)).
 
@@ -82,13 +84,13 @@ certificate shows as invalid, install Apple's [WWDR G3 intermediate](https://www
 
 ## Set up an agent
 
-1. **Agents → Add** (or pick Claude / Codex / Cursor), then **Generate key**. The Connect screen has two steps:
-   * **Give it its key.** For Claude Code and Codex, **Add key to … config** writes `HARBOR_AGENT_KEY`
+1. **Agents → Add** (or pick Claude / Codex / Cursor), then **Generate Key**. The Connect screen has two steps:
+   * **Give it its key.** For Claude Code and Codex, **Add Key to … Config** writes `HARBOR_AGENT_KEY`
      into `~/.claude/settings.json` or `~/.codex/config.toml`, keeping a `.before-harbor` backup. For Codex it
      also sets `[sandbox_workspace_write] network_access = true`, because Codex's sandbox otherwise blocks the
      Harbor socket. For other agents, copy the setup line into their environment. The key belongs in config,
      never in a prompt.
-   * **Tell it to use Harbor.** Use **Copy AI instructions** and paste them into its system prompt, `AGENTS.md`
+   * **Tell it to use Harbor.** Use **Copy AI Instructions** and paste them into its system prompt, `AGENTS.md`
      or `CLAUDE.md`. They contain no secrets.
 2. Tick the credentials it may use.
    * **Tools you can't give a key to**: use **Linked apps** instead: an app (e.g. Cursor.app) or the folder a CLI agent runs from (e.g. `~/.local/share/cursor-agent`), several per agent. Harbor asks macOS for the PID on
@@ -122,7 +124,7 @@ listens on `127.0.0.1:47821`, which Docker Desktop exposes to containers as `hos
 (other machines can't connect). Inside the container, use `harbor-container`, a dependency-free Python 3
 version of the CLI with the same commands:
 
-Give the agent the **Hermes** (container) type, then **Generate key → Write key file**. Harbor writes it to
+Give the agent the **Hermes** (container) type, then **Generate Key → Write Key File**. Harbor writes it to
 `/Users/Shared/CredentialHarbor/keys/<agent>.key`, in a folder only you can read, and rewrites it in place when you
 replace the key, so a running container sees the new one. Mount it Docker-secret style:
 
@@ -157,11 +159,13 @@ Container callers always need a key: Harbor can't see their process tree.
 
 ## Security model: read this
 
-Credential Harbor keeps secrets out of model context and out of logs. It is **not** a sandbox.
+Credential Harbor helps keep secrets out of model context and logs. It is **not** a sandbox.
 
 * Agent keys give attribution and per-agent limits, not proof of identity. Any process running as
   your user can read another agent's config, and Harbor policy lives in your home folder.
-* Redaction prevents accidents. An agent that deliberately wants a value it is allowed to use can get
+* Redaction prevents accidents. It masks the value as it is and in base64, hex, URL-encoded and JSON-escaped form,
+  not other transformations (reversed, compressed, hashed, split up, `xxd` or `od` columns), and secrets under
+  4 characters only as they are. It covers the command's output, not files the command writes. An agent that deliberately wants a value it is allowed to use can get
   it (`--env P='{{AI-X}}' -- sh -c 'echo $P | rev'`). Only grant credentials you would trust that agent
   with, and prefer least-privilege accounts and tokens.
 * `--env` and `--askpass` put the value in the child process's environment, which is visible to
